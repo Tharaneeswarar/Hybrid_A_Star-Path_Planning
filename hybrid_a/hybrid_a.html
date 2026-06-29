@@ -1,0 +1,829 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Hybrid A* — Dynamic Replanning</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    background: #080d14;
+    color: #c8d4e0;
+    font-family: 'Courier New', monospace;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    min-height: 100vh;
+    padding: 18px 12px;
+    gap: 12px;
+  }
+  h1 {
+    font-size: 13px;
+    letter-spacing: 0.18em;
+    color: #4a7fa5;
+    text-transform: uppercase;
+    font-weight: normal;
+  }
+  #canvas-wrap {
+    position: relative;
+    border: 1px solid #1a2a3a;
+    border-radius: 4px;
+    overflow: hidden;
+    cursor: crosshair;
+    box-shadow: 0 0 40px rgba(0,180,255,0.04);
+  }
+  canvas { display: block; }
+  #controls {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  button {
+    background: transparent;
+    border: 1px solid #1e3a52;
+    color: #6a9fc0;
+    font-family: 'Courier New', monospace;
+    font-size: 11px;
+    letter-spacing: 0.1em;
+    padding: 6px 14px;
+    cursor: pointer;
+    border-radius: 2px;
+    text-transform: uppercase;
+    transition: border-color 0.15s, color 0.15s;
+  }
+  button:hover { border-color: #00b4d8; color: #00e5ff; }
+  button:active { transform: scale(0.97); }
+  button.active { border-color: #f9a825; color: #f9a825; }
+  #status {
+    font-size: 11px;
+    letter-spacing: 0.08em;
+    color: #4a7fa5;
+    min-height: 16px;
+    text-align: center;
+  }
+  #legend {
+    display: flex;
+    gap: 16px;
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    color: #3a5a72;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+  .leg { display: flex; align-items: center; gap: 5px; }
+  .leg-swatch { width: 12px; height: 12px; border-radius: 2px; }
+  .hint { font-size: 10px; color: #2a4a5a; letter-spacing: 0.06em; text-align: center; }
+</style>
+</head>
+<body>
+
+<h1>Hybrid A* ─ Dynamic Path Replanning</h1>
+
+<div id="canvas-wrap">
+  <canvas id="c" width="700" height="600"></canvas>
+</div>
+
+<div id="controls">
+  <button id="btn-reset">↺ Reset</button>
+  <button id="btn-anim" id="btn-anim">▶ Animate</button>
+  <button id="btn-speed" data-speed="1">Speed: 1×</button>
+</div>
+
+<div id="status">Initialising…</div>
+
+<div id="legend">
+  <div class="leg"><div class="leg-swatch" style="background:#a02828"></div>Obstacle</div>
+  <div class="leg"><div class="leg-swatch" style="background:#3a1212"></div>Inflation zone</div>
+  <div class="leg"><div class="leg-swatch" style="background:#2E7D32"></div>Start</div>
+  <div class="leg"><div class="leg-swatch" style="background:#B71C1C"></div>Goal</div>
+  <div class="leg"><div class="leg-swatch" style="background:#F9A825"></div>Truck (animated)</div>
+</div>
+
+<div class="hint">Left-click = add obstacle &nbsp;·&nbsp; Right-click = remove &nbsp;·&nbsp; During animation: obstacle causes reverse &amp; replan</div>
+
+<script>
+// ══════════════════════════════════════════════════════════
+// CONFIG
+// ══════════════════════════════════════════════════════════
+const CW = 700, CH = 600;
+const GRID_W = 200, GRID_H = 171; // grid units (200 wide, proportional for canvas)
+const OBS_SIZE = 10;
+const ANIM_BASE_INTERVAL = 30; // ms per frame at 1x speed
+
+// ══════════════════════════════════════════════════════════
+// GRID
+// ══════════════════════════════════════════════════════════
+const grid     = new Uint8Array(GRID_W * GRID_H);
+const inflated = new Uint8Array(GRID_W * GRID_H);
+
+function gIdx(x, y) { return y * GRID_W + x; }
+
+function setRect(x1, y1, x2, y2, val) {
+  for (let x = Math.max(0,Math.round(x1)); x < Math.min(GRID_W, Math.round(x2)); x++)
+    for (let y = Math.max(0,Math.round(y1)); y < Math.min(GRID_H, Math.round(y2)); y++)
+      grid[gIdx(x, y)] = val;
+}
+
+function buildInflated(margin = 2) {
+  inflated.fill(0);
+  for (let x = 0; x < GRID_W; x++)
+    for (let y = 0; y < GRID_H; y++)
+      if (grid[gIdx(x, y)]) {
+        for (let dx = -margin; dx <= margin; dx++)
+          for (let dy = -margin; dy <= margin; dy++) {
+            const nx = x+dx, ny = y+dy;
+            if (nx>=0&&nx<GRID_W&&ny>=0&&ny<GRID_H) inflated[gIdx(nx,ny)] = 1;
+          }
+      }
+}
+
+function isObs(x, y) {
+  const xi = Math.round(x), yi = Math.round(y);
+  if (xi<0||xi>=GRID_W||yi<0||yi>=GRID_H) return true;
+  return inflated[gIdx(xi,yi)] === 1;
+}
+
+// ── Static obstacles ──────────────────────────────────────
+const STATIC_OBS = [
+  [0,0,200,2],[0,169,200,171],[0,0,2,171],[198,0,200,171],
+  [20,12,52,40],[68,6,94,32],[112,10,136,42],[22,60,44,80],
+  [74,50,98,72],[120,52,144,77],[24,94,52,114],[80,87,106,110],
+  [128,97,152,120],[40,120,64,140],[90,124,116,142],[132,114,158,137],
+  [52,150,76,172],[102,150,128,172],
+  [62,33,70,37],[107,44,110,64],[54,84,58,104],[80,117,104,120],
+  [168,70,172,100],[168,110,172,140],
+];
+const PILLAR_POS = [[64,47],[64,60],[64,74],[117,70],[117,84],[38,44],[142,97],[84,82],[48,130],[160,55],[160,125]];
+
+function buildStaticMap() {
+  grid.fill(0);
+  STATIC_OBS.forEach(o => setRect(...o, 1));
+  PILLAR_POS.forEach(([px,py]) => setRect(px, py, px+5, py+5, 1));
+}
+
+// ══════════════════════════════════════════════════════════
+// VEHICLE
+// ══════════════════════════════════════════════════════════
+const VEH = {
+  wb: 4.5, w: 2.2, fo: 1.2, ro: 1.0,
+  maxSteer: Math.PI / 6,
+  step: 2.0
+};
+VEH.len = VEH.ro + VEH.wb + VEH.fo;
+
+function vehicleMove(x, y, t, steer, dir) {
+  const s = VEH.step * dir;
+  const nx = x + s * Math.cos(t);
+  const ny = y + s * Math.sin(t);
+  const nt = ((t + (s / VEH.wb) * Math.tan(steer) + Math.PI) % (2*Math.PI)) - Math.PI;
+  return [nx, ny, nt];
+}
+
+function footprintCells(x, y, t, margin = 0.6) {
+  const c = Math.cos(t), s = Math.sin(t);
+  const hw = VEH.w/2 + margin;
+  const fr = VEH.wb + VEH.fo + margin;
+  const re = -(VEH.ro + margin);
+  const nl = Math.max(4, Math.ceil((fr-re)/0.8)+1);
+  const nw = Math.max(4, Math.ceil(2*hw/0.8)+1);
+  const cells = [];
+  for (let i = 0; i < nl; i++) {
+    const lx = re + (fr-re)*i/(nl-1);
+    for (let j = 0; j < nw; j++) {
+      const ly = -hw + 2*hw*j/(nw-1);
+      cells.push([Math.round(x+lx*c-ly*s), Math.round(y+lx*s+ly*c)]);
+    }
+  }
+  return cells;
+}
+
+function collides(x, y, t) {
+  return footprintCells(x, y, t).some(([cx,cy]) => isObs(cx, cy));
+}
+
+// ══════════════════════════════════════════════════════════
+// HYBRID A*
+// ══════════════════════════════════════════════════════════
+const STEERS = [-1, -0.5, 0, 0.5, 1].map(s => s * VEH.maxSteer);
+const XY_RES = 2.0, TH_RES = Math.PI/18, W_HEUR = 2.0;
+const MAX_ITER = 12000;
+
+function heur(x, y, gx, gy) { return Math.hypot(gx-x, gy-y); }
+
+function nodeKey(x, y, t) {
+  const ti = Math.round(((t % (2*Math.PI)) + 2*Math.PI) % (2*Math.PI) / TH_RES);
+  return (Math.round(x/XY_RES) * 100000 + Math.round(y/XY_RES)) * 100 + ti;
+}
+
+// Min-heap
+class MinHeap {
+  constructor() { this.h = []; }
+  push(pri, val) {
+    this.h.push([pri, val]);
+    this._up(this.h.length - 1);
+  }
+  pop() {
+    const top = this.h[0];
+    const last = this.h.pop();
+    if (this.h.length) { this.h[0] = last; this._down(0); }
+    return top;
+  }
+  get size() { return this.h.length; }
+  _up(i) {
+    while (i > 0) {
+      const p = (i-1)>>1;
+      if (this.h[p][0] <= this.h[i][0]) break;
+      [this.h[p], this.h[i]] = [this.h[i], this.h[p]]; i = p;
+    }
+  }
+  _down(i) {
+    const n = this.h.length;
+    while (true) {
+      let s = i, l=2*i+1, r=2*i+2;
+      if (l<n&&this.h[l][0]<this.h[s][0]) s=l;
+      if (r<n&&this.h[r][0]<this.h[s][0]) s=r;
+      if (s===i) break;
+      [this.h[s],this.h[i]]=[this.h[i],this.h[s]]; i=s;
+    }
+  }
+}
+
+function planPath(startX, startY, startT, goalX, goalY, goalT) {
+  const heap = new MinHeap();
+  const closed = new Set();
+  const best = new Map();
+
+  function isGoal(x, y, t) {
+    if (heur(x,y,goalX,goalY) > 5) return false;
+    if (goalT !== undefined) {
+      const da = Math.abs((t - goalT + Math.PI) % (2*Math.PI) - Math.PI);
+      return da < Math.PI/6;
+    }
+    return true;
+  }
+
+  const startNode = { x:startX, y:startY, t:startT, cost:0, par:null };
+  heap.push(W_HEUR * heur(startX,startY,goalX,goalY), startNode);
+
+  let iter = 0;
+  while (heap.size && iter < MAX_ITER) {
+    iter++;
+    const [, cur] = heap.pop();
+    const k = nodeKey(cur.x, cur.y, cur.t);
+    if (closed.has(k)) continue;
+    closed.add(k);
+    if (isGoal(cur.x, cur.y, cur.t)) {
+      const path = [];
+      let n = cur;
+      while (n) { path.push([n.x, n.y, n.t]); n = n.par; }
+      return path.reverse();
+    }
+    for (const st of STEERS) {
+      for (const d of [1, -1]) {
+        const [nx, ny, nt] = vehicleMove(cur.x, cur.y, cur.t, st, d);
+        if (collides(nx, ny, nt)) continue;
+        const cost = cur.cost + VEH.step + (d===-1 ? 5 : 0) + 0.5*Math.abs(st);
+        const nk = nodeKey(nx, ny, nt);
+        if (best.has(nk) && best.get(nk) <= cost) continue;
+        best.set(nk, cost);
+        const f = cost + W_HEUR * heur(nx, ny, goalX, goalY);
+        heap.push(f, { x:nx, y:ny, t:nt, cost, par:cur });
+      }
+    }
+  }
+  return null;
+}
+
+function smoothPath(path, win=4, iters=3) {
+  if (!path || path.length < win+2) return path;
+  let pts = path.map(p => [p[0], p[1]]);
+  const ths = path.map(p => p[2]);
+  for (let it = 0; it < iters; it++) {
+    const s = pts.map(p => [...p]);
+    for (let i = 1; i < pts.length-1; i++) {
+      const lo = Math.max(0, i-Math.floor(win/2));
+      const hi = Math.min(pts.length, i+Math.floor(win/2)+1);
+      s[i] = [0,1].map(d => pts.slice(lo,hi).reduce((a,p)=>a+p[d],0)/(hi-lo));
+    }
+    pts = s;
+  }
+  return pts.map((p, i) => [p[0], p[1], ths[i]]);
+}
+
+// Find closest point on path to a given position
+function closestPathIdx(path, x, y) {
+  let best = 0, bestDist = Infinity;
+  for (let i = 0; i < path.length; i++) {
+    const d = Math.hypot(path[i][0]-x, path[i][1]-y);
+    if (d < bestDist) { bestDist = d; best = i; }
+  }
+  return best;
+}
+
+// ══════════════════════════════════════════════════════════
+// COORDINATE TRANSFORMS
+// ══════════════════════════════════════════════════════════
+function gx(x) { return x * CW / GRID_W; }
+function gy(y) { return CH - y * CH / GRID_H; }
+function screenToGrid(px, py) {
+  return [px * GRID_W / CW, (CH - py) * GRID_H / CH];
+}
+
+// ══════════════════════════════════════════════════════════
+// RENDERING
+// ══════════════════════════════════════════════════════════
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+
+function drawGrid() {
+  const imgData = ctx.createImageData(CW, CH);
+  const d = imgData.data;
+  for (let gxc = 0; gxc < GRID_W; gxc++) {
+    for (let gyc = 0; gyc < GRID_H; gyc++) {
+      const obs = grid[gIdx(gxc, gyc)];
+      const inf = inflated[gIdx(gxc, gyc)];
+      const px0 = Math.round(gxc*CW/GRID_W), px1 = Math.round((gxc+1)*CW/GRID_W);
+      const py0 = Math.round((GRID_H-1-gyc)*CH/GRID_H), py1 = Math.round((GRID_H-gyc)*CH/GRID_H);
+      let r=16, g=22, b=32;
+      if (obs)      { r=160; g=40; b=40; }
+      else if (inf) { r=58;  g=18; b=18; }
+      for (let px=px0; px<px1; px++)
+        for (let py=py0; py<py1; py++) {
+          const i=(py*CW+px)*4;
+          d[i]=r; d[i+1]=g; d[i+2]=b; d[i+3]=255;
+        }
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+  ctx.strokeStyle='rgba(255,255,255,0.03)'; ctx.lineWidth=0.5;
+  for(let i=0;i<=GRID_W;i+=20){ctx.beginPath();ctx.moveTo(gx(i),0);ctx.lineTo(gx(i),CH);ctx.stroke();}
+  for(let i=0;i<=GRID_H;i+=20){ctx.beginPath();ctx.moveTo(0,gy(i));ctx.lineTo(CW,gy(i));ctx.stroke();}
+}
+
+function drawDynObs() {
+  dynObs.forEach(([x1,y1,x2,y2]) => {
+    const px=gx(x1), py=gy(y2), pw=gx(x2)-gx(x1), ph=gy(y1)-gy(y2);
+    ctx.fillStyle='rgba(255,109,0,0.18)';
+    ctx.fillRect(px,py,pw,ph);
+    ctx.strokeStyle='#FF6D00'; ctx.lineWidth=1.5;
+    ctx.strokeRect(px,py,pw,ph);
+  });
+}
+
+function drawPath(path, color='rgba(0,229,255,0.85)', glowColor='rgba(0,229,255,0.1)') {
+  if (!path || !path.length) return;
+  const sp = smoothPath(path) || path;
+  // glow
+  ctx.strokeStyle = glowColor; ctx.lineWidth = 10; ctx.setLineDash([]);
+  ctx.beginPath(); sp.forEach((p,i) => { i?ctx.lineTo(gx(p[0]),gy(p[1])):ctx.moveTo(gx(p[0]),gy(p[1])); }); ctx.stroke();
+  // dashed line
+  ctx.strokeStyle = color; ctx.lineWidth = 1.5; ctx.setLineDash([6,4]);
+  ctx.beginPath(); sp.forEach((p,i) => { i?ctx.lineTo(gx(p[0]),gy(p[1])):ctx.moveTo(gx(p[0]),gy(p[1])); }); ctx.stroke();
+  ctx.setLineDash([]);
+  // ghost trucks every ~6 nodes
+  const step = Math.max(1, Math.floor(sp.length/6));
+  for (let i=step; i<sp.length-step; i+=step) drawTruck(sp[i][0],sp[i][1],sp[i][2],'#1565C0',0.15);
+}
+
+function drawReversePath(path, fromIdx, toIdx) {
+  if (!path || fromIdx <= toIdx) return;
+  const sp = smoothPath(path) || path;
+  ctx.strokeStyle='rgba(255,165,0,0.6)'; ctx.lineWidth=2; ctx.setLineDash([4,5]);
+  ctx.beginPath();
+  for (let i=fromIdx; i>=toIdx; i--) {
+    const p=sp[i];
+    i===fromIdx ? ctx.moveTo(gx(p[0]),gy(p[1])) : ctx.lineTo(gx(p[0]),gy(p[1]));
+  }
+  ctx.stroke(); ctx.setLineDash([]);
+}
+
+function drawTruck(x, y, t, color='#1565C0', alpha=1.0) {
+  const scx = CW / GRID_W;
+  const scy = CH / GRID_H;
+  ctx.save();
+  ctx.translate(gx(x), gy(y));
+  // We need to handle the y-flip manually
+  ctx.rotate(-t);
+  ctx.scale(scx, scy);
+  // mirror y because screen is flipped
+  ctx.scale(1, -1);
+
+  ctx.globalAlpha = alpha;
+
+  const hw = VEH.w/2, fr = VEH.wb+VEH.fo, re = -VEH.ro;
+
+  // body
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.roundRect(re, -hw, fr-re, VEH.w, 0.35);
+  ctx.fill();
+
+  // cab (front section)
+  ctx.fillStyle = '#0a2a5a';
+  ctx.beginPath();
+  ctx.roundRect(fr-1.9, -hw, 1.9, VEH.w, 0.2);
+  ctx.fill();
+
+  // windshield
+  ctx.strokeStyle = '#7ecbef'; ctx.lineWidth = 0.15;
+  ctx.beginPath(); ctx.moveTo(fr-0.22, -hw+0.32); ctx.lineTo(fr-0.22, hw-0.32); ctx.stroke();
+
+  // wheels
+  ctx.fillStyle = '#111';
+  [
+    [VEH.wb*0.82,  hw, 1],
+    [VEH.wb*0.82, -hw,-1],
+    [0,            hw, 1],
+    [0,           -hw,-1],
+  ].forEach(([wlx, wly, sign]) => {
+    ctx.beginPath();
+    ctx.rect(wlx-0.5, wly - sign*0.38, 1.0, sign*0.45);
+    ctx.fill();
+  });
+
+  // heading stripe
+  ctx.strokeStyle='rgba(255,255,255,0.5)'; ctx.lineWidth=0.12;
+  ctx.beginPath(); ctx.moveTo(re+1, 0); ctx.lineTo(fr-1, 0); ctx.stroke();
+
+  ctx.globalAlpha = 1;
+  ctx.restore();
+}
+
+function drawGoalMarker(x, y) {
+  ctx.strokeStyle='#FF5252'; ctx.lineWidth=2;
+  ctx.beginPath(); ctx.arc(gx(x), gy(y), 12, 0, Math.PI*2); ctx.stroke();
+  ctx.strokeStyle='rgba(255,82,82,0.3)'; ctx.lineWidth=5;
+  ctx.beginPath(); ctx.arc(gx(x), gy(y), 18, 0, Math.PI*2); ctx.stroke();
+}
+
+function drawProgressBar(idx, total) {
+  const barW = CW - 20, barH = 4;
+  const bx = 10, by = CH - 10;
+  ctx.fillStyle='rgba(255,255,255,0.05)';
+  ctx.fillRect(bx, by, barW, barH);
+  const progress = Math.max(0, Math.min(1, idx/Math.max(1,total-1)));
+  ctx.fillStyle = animState==='reversing' ? '#f9a825' : '#00e5ff';
+  ctx.fillRect(bx, by, barW*progress, barH);
+}
+
+function redraw() {
+  ctx.clearRect(0, 0, CW, CH);
+  drawGrid();
+  drawDynObs();
+  if (currentPath) drawPath(currentPath);
+  if (newPath) drawPath(newPath, 'rgba(0,255,140,0.8)', 'rgba(0,255,140,0.07)');
+  drawGoalMarker(GOAL[0], GOAL[1]);
+  drawTruck(START[0], START[1], START[2], '#2E7D32', 0.95);
+  drawTruck(GOAL[0], GOAL[1], GOAL[2], '#B71C1C', 0.95);
+
+  // animated truck
+  const displayPath = (animState==='reversing' || animState==='forward-new') ? currentPath : currentPath;
+  if (animating && displayPath) {
+    const sp = smoothPath(displayPath) || displayPath;
+    if (animState === 'reversing') {
+      // draw reverse path segment highlight
+      drawReversePath(currentPath, animIdx, mergeIdx);
+    }
+    if (animIdx >= 0 && animIdx < sp.length) {
+      drawTruck(sp[animIdx][0], sp[animIdx][1], sp[animIdx][2], '#F9A825', 1.0);
+    }
+  }
+
+  // show new path truck position after merge
+  if (animState === 'forward-new' && newPath) {
+    const sp2 = smoothPath(newPath) || newPath;
+    if (newAnimIdx >= 0 && newAnimIdx < sp2.length)
+      drawTruck(sp2[newAnimIdx][0], sp2[newAnimIdx][1], sp2[newAnimIdx][2], '#F9A825', 1.0);
+  }
+
+  if (animating || animState==='forward-new') {
+    const total = currentPath ? (smoothPath(currentPath)||currentPath).length : 1;
+    drawProgressBar(animIdx, total);
+  }
+}
+
+// ══════════════════════════════════════════════════════════
+// STATE
+// ══════════════════════════════════════════════════════════
+const START = [8, 8, 0];
+const GOAL  = [186, 158, Math.PI/2];
+let dynObs = [];
+let currentPath = null;
+let newPath = null;
+let replanning = false;
+let animating = false;
+let animIdx = -1;
+let newAnimIdx = -1;
+let animTimer = null;
+let animState = 'idle'; // idle | forward | reversing | forward-new
+let mergeIdx = 0; // where new path branches from old
+let speed = 1; // animation speed multiplier
+let pendingReplan = false;
+
+function setStatus(msg) {
+  document.getElementById('status').textContent = msg;
+}
+
+buildStaticMap();
+buildInflated();
+redraw();
+setStatus('Computing initial path…');
+
+// Initial plan
+setTimeout(() => {
+  const path = planPath(START[0], START[1], START[2], GOAL[0], GOAL[1], GOAL[2]);
+  currentPath = path;
+  if (path) setStatus(`✔ Path found — ${path.length} nodes  ·  LMB = obstacle  ·  RMB = remove`);
+  else setStatus('✘ No path found');
+  redraw();
+}, 30);
+
+// ══════════════════════════════════════════════════════════
+// ANIMATION ENGINE
+// ══════════════════════════════════════════════════════════
+function stopAnim() {
+  if (animTimer) { clearTimeout(animTimer); animTimer = null; }
+  animating = false;
+  animState = 'idle';
+  animIdx = -1;
+  newAnimIdx = -1;
+  newPath = null;
+  mergeIdx = 0;
+  updateAnimButton();
+}
+
+function startAnim() {
+  if (!currentPath) { setStatus('No path to animate'); return; }
+  stopAnim();
+  animating = true;
+  animState = 'forward';
+  animIdx = 0;
+  newPath = null;
+  updateAnimButton();
+  scheduleFrame();
+}
+
+function scheduleFrame() {
+  const interval = Math.round(ANIM_BASE_INTERVAL / speed);
+  animTimer = setTimeout(animStep, interval);
+}
+
+function animStep() {
+  if (!animating && animState !== 'forward-new') return;
+
+  if (animState === 'forward') {
+    const sp = smoothPath(currentPath) || currentPath;
+    if (animIdx >= sp.length) {
+      // reached goal
+      animState = 'idle';
+      animating = false;
+      animIdx = sp.length - 1;
+      setStatus('✔ Truck reached goal!');
+      updateAnimButton();
+      redraw();
+      return;
+    }
+    setStatus(`▶ Forward  ${animIdx}/${sp.length}  [${Math.round(animIdx/sp.length*100)}%]`);
+    redraw();
+    animIdx++;
+    scheduleFrame();
+
+  } else if (animState === 'reversing') {
+    // move back toward mergeIdx
+    if (animIdx <= mergeIdx) {
+      // done reversing — switch to new path
+      animState = 'forward-new';
+      animating = false; // we use newAnimIdx now
+      const sp2 = smoothPath(newPath) || newPath;
+      newAnimIdx = 0;
+      setStatus('↩ Rejoining new path…');
+      redraw();
+      scheduleFrame();
+      return;
+    }
+    const sp = smoothPath(currentPath) || currentPath;
+    setStatus(`↩ Reversing… ${animIdx} → ${mergeIdx}`);
+    redraw();
+    animIdx--;
+    scheduleFrame();
+
+  } else if (animState === 'forward-new') {
+    const sp2 = smoothPath(newPath) || newPath;
+    if (newAnimIdx >= sp2.length) {
+      animState = 'idle';
+      animating = false;
+      currentPath = newPath;
+      newPath = null;
+      newAnimIdx = -1;
+      animIdx = -1;
+      setStatus('✔ Truck reached goal via new path!');
+      updateAnimButton();
+      redraw();
+      return;
+    }
+    setStatus(`▶ New path  ${newAnimIdx}/${sp2.length}  [${Math.round(newAnimIdx/sp2.length*100)}%]`);
+    redraw();
+    newAnimIdx++;
+    scheduleFrame();
+  }
+}
+
+// Called when an obstacle is added during animation
+function handleObstacleDuringAnim() {
+  if (!animating && animState !== 'forward-new') return;
+
+  // Which path are we currently on and where is the truck?
+  let activePath, truckIdx;
+  if (animState === 'forward') {
+    activePath = currentPath;
+    truckIdx = animIdx;
+  } else if (animState === 'forward-new') {
+    activePath = newPath;
+    truckIdx = newAnimIdx;
+  } else {
+    return; // already reversing
+  }
+
+  if (!activePath) return;
+
+  const sp = smoothPath(activePath) || activePath;
+
+  // Find first collision point ahead of truck
+  let collisionIdx = -1;
+  for (let i = truckIdx; i < sp.length; i++) {
+    if (collides(sp[i][0], sp[i][1], sp[i][2])) {
+      collisionIdx = i;
+      break;
+    }
+  }
+
+  if (collisionIdx === -1) return; // no collision ahead, continue
+
+  // Find the junction point — walk back from collision to find last safe node
+  let junctionIdx = collisionIdx - 1;
+  while (junctionIdx > 0 && collides(sp[junctionIdx][0], sp[junctionIdx][1], sp[junctionIdx][2])) {
+    junctionIdx--;
+  }
+  junctionIdx = Math.max(0, Math.min(junctionIdx, truckIdx));
+
+  // Replan from junction
+  buildInflated();
+  const junction = sp[junctionIdx];
+  const newRawPath = planPath(junction[0], junction[1], junction[2], GOAL[0], GOAL[1], GOAL[2]);
+
+  if (!newRawPath) {
+    setStatus('⚠ Obstacle blocks all routes — reversing to start');
+    // fall back: reverse to start
+    if (animState === 'forward-new') {
+      currentPath = newPath;
+      newPath = null;
+    }
+    mergeIdx = 0;
+    animState = 'reversing';
+    animating = true;
+    animIdx = truckIdx;
+    redraw();
+    scheduleFrame();
+    return;
+  }
+
+  setStatus('⟳ Obstacle detected — reversing to junction…');
+
+  // Switch current tracking path if we were on newPath
+  if (animState === 'forward-new') {
+    currentPath = newPath;
+    animIdx = newAnimIdx;
+  }
+
+  newPath = newRawPath;
+  mergeIdx = junctionIdx;
+  animState = 'reversing';
+  animating = true;
+  // animIdx stays as truckIdx
+  redraw();
+  // don't reschedule — let existing timer chain handle it
+}
+
+function updateAnimButton() {
+  const btn = document.getElementById('btn-anim');
+  const isActive = animating || animState === 'forward-new' || animState === 'reversing';
+  btn.textContent = isActive ? '⏸ Pause' : '▶ Animate';
+  btn.classList.toggle('active', isActive);
+}
+
+// ══════════════════════════════════════════════════════════
+// OBSTACLE MANAGEMENT
+// ══════════════════════════════════════════════════════════
+function addObstacle(mx, my) {
+  const half = OBS_SIZE/2;
+  if (Math.hypot(mx-START[0],my-START[1])<15 || Math.hypot(mx-GOAL[0],my-GOAL[1])<15) {
+    setStatus('⚠ Cannot block start or goal zone'); redraw(); return;
+  }
+  const o = [mx-half, my-half, mx+half, my+half];
+  setRect(...o, 1);
+  dynObs.push(o);
+
+  const isAnimRunning = animating || animState==='forward-new' || animState==='reversing';
+  if (isAnimRunning) {
+    // Check if the new obstacle affects the current route
+    handleObstacleDuringAnim();
+  } else {
+    // Static replan
+    buildInflated();
+    if (animTimer) { clearTimeout(animTimer); animTimer = null; }
+    setStatus('⟳ Replanning…');
+    redraw();
+    setTimeout(() => {
+      const path = planPath(START[0],START[1],START[2], GOAL[0],GOAL[1],GOAL[2]);
+      currentPath = path;
+      newPath = null;
+      if (path) setStatus(`✔ Path found — ${path.length} nodes`);
+      else setStatus('✘ No path — remove some obstacles (RMB)');
+      replanning = false;
+      redraw();
+    }, 20);
+    replanning = true;
+  }
+}
+
+function removeObstacle(mx, my) {
+  const half = OBS_SIZE/2;
+  const before = dynObs.length;
+  const toRemove = dynObs.filter(([x1,y1,x2,y2]) =>
+    mx>=x1-half&&mx<=x2+half&&my>=y1-half&&my<=y2+half);
+  toRemove.forEach(o => setRect(...o, 0));
+  dynObs = dynObs.filter(o => !toRemove.includes(o));
+  if (dynObs.length < before) {
+    buildInflated();
+    if (!animating && animState==='idle') {
+      setStatus('⟳ Replanning after removal…');
+      redraw();
+      setTimeout(()=>{
+        currentPath = planPath(START[0],START[1],START[2],GOAL[0],GOAL[1],GOAL[2]);
+        newPath = null;
+        setStatus(currentPath ? `✔ Path found — ${currentPath.length} nodes` : '✘ No path found');
+        redraw();
+      }, 20);
+    } else {
+      setStatus('− Obstacle removed'); redraw();
+    }
+  } else {
+    setStatus('No dynamic obstacle at cursor'); redraw();
+  }
+}
+
+// ══════════════════════════════════════════════════════════
+// EVENT HANDLERS
+// ══════════════════════════════════════════════════════════
+canvas.addEventListener('contextmenu', e => e.preventDefault());
+
+canvas.addEventListener('mousedown', e => {
+  const r = canvas.getBoundingClientRect();
+  const [mx, my] = screenToGrid(e.clientX-r.left, e.clientY-r.top);
+  if (e.button === 0) addObstacle(Math.round(mx), Math.round(my));
+  else if (e.button === 2) removeObstacle(Math.round(mx), Math.round(my));
+});
+
+document.getElementById('btn-reset').onclick = () => {
+  stopAnim();
+  dynObs.forEach(o => setRect(...o, 0));
+  dynObs = [];
+  buildInflated();
+  setStatus('↺ Reset — replanning…');
+  redraw();
+  setTimeout(()=>{
+    currentPath = planPath(START[0],START[1],START[2],GOAL[0],GOAL[1],GOAL[2]);
+    newPath = null;
+    setStatus(currentPath ? `✔ Path found — ${currentPath.length} nodes` : '✘ No path');
+    redraw();
+  }, 20);
+};
+
+document.getElementById('btn-anim').onclick = () => {
+  const isActive = animating || animState==='forward-new' || animState==='reversing';
+  if (isActive) {
+    stopAnim();
+    setStatus('⏸ Animation paused');
+    redraw();
+  } else {
+    startAnim();
+  }
+};
+
+document.getElementById('btn-speed').onclick = function() {
+  const speeds = [1, 2, 4, 0.5];
+  const cur = speeds.indexOf(speed);
+  speed = speeds[(cur+1) % speeds.length];
+  this.textContent = `Speed: ${speed}×`;
+};
+
+// Keyboard
+document.addEventListener('keydown', e => {
+  if (e.key === ' ') { e.preventDefault(); document.getElementById('btn-anim').click(); }
+  if (e.key === 'r' || e.key === 'R') document.getElementById('btn-reset').click();
+});
+</script>
+</body>
+</html>
